@@ -24,9 +24,10 @@ import logging
 import re
 import sys
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
+import html
 import requests
 from telegram import Update, Bot
 from telegram.ext import Application, CommandHandler, ContextTypes
@@ -35,6 +36,7 @@ from telegram.error import TelegramError
 from config import (
     TELEGRAM_BOT_TOKEN,
     CHECK_INTERVAL,
+    MAX_VACANCY_AGE_HOURS,
     HH_UZ_RSS_BASE_URL,
     HH_GLOBAL_RSS_BASE_URL,
     UZBEKISTAN_AREA_ID,
@@ -43,6 +45,7 @@ from config import (
     RELEVANT_KEYWORDS,
     SPAM_TITLE_BLOCKLIST,
     get_search_profile,
+    START_ALERTS,
 )
 from database import (
     init_db,
@@ -52,6 +55,9 @@ from database import (
     get_users_count,
     is_vacancy_seen_by_user,
     mark_vacancy_seen_by_user,
+    mark_vacancies_seen_by_user,
+    begin_initial_sync,
+    complete_initial_sync,
 )
 
 # Configure logging
@@ -63,6 +69,26 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+# Avoid logging Telegram API request URLs, which embed the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+INITIAL_VACANCY_LIMIT = 5
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _published_dt(vacancy: dict):
+    """Parse a vacancy's publish time as an aware datetime, or None."""
+    raw = vacancy.get("published_at") or ""
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _newest_first(vacancies: list) -> None:
+    vacancies.sort(key=lambda v: _published_dt(v) or _EPOCH, reverse=True)
 
 
 # ==================== RSS Parsing ====================
@@ -355,16 +381,24 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         username=user.username,
         first_name=user.first_name
     )
+    should_send_initial_vacancies = begin_initial_sync(user.id)
 
     active, total = get_users_count()
-    profile = get_search_profile(user.id)
+    profile = get_search_profile(user.id, user.username)
     query_summary = "\n".join(f"  • {q}" for q in profile["queries"])
+    location_summary = (
+        "<b>Узбекистан:</b> вакансии в регионе"
+        if not profile.get("include_remote", True)
+        else (
+            "<b>двух потоков</b>:\n\n"
+            "1️⃣ <b>Узбекистан:</b> вакансии в регионе\n"
+            "2️⃣ <b>НОВАЯ УДАЛЕНКА:</b> удаленная работа со всего мира (кроме Узбекистана)"
+        )
+    )
 
     await update.message.reply_html(
         f"👋 Привет, <b>{user.first_name or 'друг'}</b>!\n\n"
-        f"🔔 Вы подписаны на уведомления с <b>двух потоков</b>:\n\n"
-        f"1️⃣ <b>Узбекистан:</b> вакансии в регионе\n"
-        f"2️⃣ <b>НОВАЯ УДАЛЕНКА:</b> удаленная работа со всего мира (кроме Узбекистана)\n\n"
+        f"🔔 Вы подписаны на уведомления: {location_summary}\n\n"
         f"🎯 <b>Направления поиска:</b>\n"
         f"{query_summary}\n\n"
         f"⏱ Проверка каждые {CHECK_INTERVAL // 60} мин.\n"
@@ -373,8 +407,29 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
     logger.info(f"User subscribed: {user.id} (@{user.username})")
 
-    # Send current vacancies to the new user
-    asyncio.create_task(send_existing_vacancies_to_user(context.bot, user.id))
+    alert_chat_id = START_ALERTS.get(user.id)
+    if alert_chat_id:
+        username = f"@{html.escape(user.username)}" if user.username else "—"
+        try:
+            await context.bot.send_message(
+                chat_id=alert_chat_id,
+                text=(
+                    "🔔 <b>/start</b>\n"
+                    f"ID: <code>{user.id}</code>\n"
+                    f"Имя: {html.escape(user.full_name or '—')}\n"
+                    f"Username: {username}"
+                ),
+                parse_mode="HTML",
+            )
+        except TelegramError as e:
+            logger.error(f"Failed to send /start alert for {user.id} to {alert_chat_id}: {e}")
+
+    # A new subscriber sees only five current listings. The full snapshot is
+    # recorded first, so the periodic checker cannot replay old vacancies.
+    if should_send_initial_vacancies:
+        asyncio.create_task(
+            send_existing_vacancies_to_user(context.bot, user.id, user.username)
+        )
 
 
 async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -407,16 +462,18 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 # ==================== Notification Helpers ====================
 
-async def send_existing_vacancies_to_user(bot: Bot, telegram_id: int) -> None:
-    """Send existing vacancies to a newly subscribed user across both gates."""
+async def send_existing_vacancies_to_user(
+    bot: Bot, telegram_id: int, username: str = None
+) -> None:
+    """Send only the top initial listings, then baseline all currently known ones."""
     await asyncio.sleep(1)
 
     all_vacancies = []
     seen_ids = set()
-    profile = get_search_profile(telegram_id)
+    profile = get_search_profile(telegram_id, username)
 
     for query in profile["queries"]:
-        for experience in EXPERIENCE_FILTERS:
+        for experience in profile.get("experience_filters", EXPERIENCE_FILTERS):
             # Gate 1: Uzbekistan
             uz_vacs = fetch_uz_vacancies(query, experience, profile)
             for v in uz_vacs:
@@ -430,29 +487,46 @@ async def send_existing_vacancies_to_user(bot: Bot, telegram_id: int) -> None:
                     seen_ids.add(vid)
 
             # Gate 2: Remote Worldwide
-            rem_vacs = fetch_remote_vacancies(query, experience, profile)
-            for v in rem_vacs:
-                vid = str(v.get("id"))
-                if (
-                    vid
-                    and vid not in seen_ids
-                    and not is_vacancy_seen_by_user(telegram_id, vid)
-                ):
-                    all_vacancies.append(v)
-                    seen_ids.add(vid)
+            if profile.get("include_remote", True):
+                rem_vacs = fetch_remote_vacancies(query, experience, profile)
+                for v in rem_vacs:
+                    vid = str(v.get("id"))
+                    if (
+                        vid
+                        and vid not in seen_ids
+                        and not is_vacancy_seen_by_user(telegram_id, vid)
+                    ):
+                        all_vacancies.append(v)
+                        seen_ids.add(vid)
 
             await asyncio.sleep(0.25)
 
-    all_vacancies.sort(
-        key=lambda x: x.get("published_at", ""),
-        reverse=True
+    _newest_first(all_vacancies)
+
+    # Store every item in the current feeds before sending anything. This is
+    # what makes subsequent runs notify only about vacancies that arrive later.
+    mark_vacancies_seen_by_user(
+        telegram_id,
+        [str(vacancy["id"]) for vacancy in all_vacancies if vacancy.get("id")],
     )
 
-    if all_vacancies:
+    try:
+        if not all_vacancies:
+            return
+
+        initial_vacancies = all_vacancies[:INITIAL_VACANCY_LIMIT]
+        initial_scope = (
+            "Узбекистан"
+            if not profile.get("include_remote", True)
+            else "Узбекистан + Удаленка"
+        )
         try:
             await bot.send_message(
                 chat_id=telegram_id,
-                text=f"📋 <b>Текущие вакансии (Узбекистан + Удаленка, {len(all_vacancies)} шт.):</b>",
+                text=(
+                    "📋 <b>Пять самых свежих вакансий "
+                    f"({initial_scope}):</b>"
+                ),
                 parse_mode="HTML"
             )
         except TelegramError as e:
@@ -461,7 +535,7 @@ async def send_existing_vacancies_to_user(bot: Bot, telegram_id: int) -> None:
 
         await asyncio.sleep(0.5)
 
-        for vacancy in all_vacancies[:20]:
+        for vacancy in initial_vacancies:
             try:
                 message = format_vacancy_message(vacancy)
                 await bot.send_message(
@@ -470,35 +544,29 @@ async def send_existing_vacancies_to_user(bot: Bot, telegram_id: int) -> None:
                     parse_mode="HTML",
                     disable_web_page_preview=False
                 )
-                mark_vacancy_seen_by_user(telegram_id, str(vacancy["id"]))
                 await asyncio.sleep(0.3)
             except TelegramError as e:
                 logger.warning(f"Failed to send vacancy to {telegram_id}: {e}")
                 break
-
-        if len(all_vacancies) > 20:
-            try:
-                await bot.send_message(
-                    chat_id=telegram_id,
-                    text=f"... и ещё {len(all_vacancies) - 20} вакансий. Новые будут приходить автоматически!",
-                    parse_mode="HTML"
-                )
-            except TelegramError:
-                pass
+    finally:
+        complete_initial_sync(telegram_id)
 
 
 async def check_new_vacancies(bot: Bot) -> None:
     """Check and notify each active user using only that user's profile."""
     for telegram_id, username, first_name in get_active_users():
-        profile = get_search_profile(telegram_id)
+        profile = get_search_profile(telegram_id, username)
         new_vacancies = []
         seen_in_this_run = set()
 
         for query in profile["queries"]:
-            for experience in EXPERIENCE_FILTERS:
+            for experience in profile.get("experience_filters", EXPERIENCE_FILTERS):
                 for vacancies in (
                     fetch_uz_vacancies(query, experience, profile),
-                    fetch_remote_vacancies(query, experience, profile),
+                    *(
+                        (fetch_remote_vacancies(query, experience, profile),)
+                        if profile.get("include_remote", True) else ()
+                    ),
                 ):
                     for vacancy in vacancies:
                         vacancy_id = str(vacancy.get("id"))
@@ -511,7 +579,20 @@ async def check_new_vacancies(bot: Bot) -> None:
                             seen_in_this_run.add(vacancy_id)
                 await asyncio.sleep(0.25)
 
-        new_vacancies.sort(key=lambda x: x.get("published_at", ""), reverse=True)
+        # Only send recently published vacancies. Stale ones that newly
+        # surfaced in a feed are recorded as seen so they never come back.
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_VACANCY_AGE_HOURS)
+        stale = [v for v in new_vacancies if (_published_dt(v) or cutoff) < cutoff]
+        if stale:
+            mark_vacancies_seen_by_user(telegram_id, [str(v["id"]) for v in stale])
+            logger.info(
+                f"User {telegram_id}: skipped {len(stale)} vacancies older than "
+                f"{MAX_VACANCY_AGE_HOURS}h"
+            )
+        stale_ids = {id(v) for v in stale}
+        new_vacancies = [v for v in new_vacancies if id(v) not in stale_ids]
+
+        _newest_first(new_vacancies)
         for vacancy in new_vacancies:
             try:
                 await bot.send_message(

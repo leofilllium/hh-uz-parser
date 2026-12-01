@@ -52,8 +52,22 @@ class UserSeenVacancy(Base):
     notified_at = Column(DateTime, default=datetime.utcnow)
 
 
+class UserInitialSync(Base):
+    """Tracks a subscriber's one-time initial vacancy snapshot."""
+    __tablename__ = "user_initial_syncs"
+
+    telegram_id = Column(BigInteger, primary_key=True)
+    is_syncing = Column(Boolean, default=False, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+
+
 # Database engine and session
-engine = create_engine(DATABASE_URL, echo=False)
+# SQLAlchemy 2.1+ maps a bare "postgresql://" to psycopg (v3), but only
+# psycopg2-binary is installed, so name the driver explicitly.
+_db_url = DATABASE_URL
+if _db_url.startswith("postgresql://"):
+    _db_url = "postgresql+psycopg2://" + _db_url[len("postgresql://"):]
+engine = create_engine(_db_url, echo=False)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
@@ -119,7 +133,13 @@ def get_active_users() -> list:
     """Get all active users."""
     db = SessionLocal()
     try:
-        users = db.query(User).filter(User.is_active == True).all()
+        syncing_user_ids = db.query(UserInitialSync.telegram_id).filter(
+            UserInitialSync.is_syncing == True
+        )
+        users = db.query(User).filter(
+            User.is_active == True,
+            ~User.telegram_id.in_(syncing_user_ids),
+        ).all()
         return [(u.telegram_id, u.username, u.first_name) for u in users]
     finally:
         db.close()
@@ -190,6 +210,63 @@ def mark_vacancy_seen_by_user(telegram_id: int, vacancy_id: str) -> None:
             UserSeenVacancy.vacancy_id == vacancy_id,
         ).first():
             db.add(UserSeenVacancy(telegram_id=telegram_id, vacancy_id=vacancy_id))
+            db.commit()
+    finally:
+        db.close()
+
+
+def mark_vacancies_seen_by_user(telegram_id: int, vacancy_ids: list[str]) -> None:
+    """Record a baseline snapshot so old vacancies are never replayed."""
+    unique_ids = {vacancy_id for vacancy_id in vacancy_ids if vacancy_id}
+    if not unique_ids:
+        return
+
+    db = SessionLocal()
+    try:
+        existing_ids = {
+            row.vacancy_id for row in db.query(UserSeenVacancy.vacancy_id).filter(
+                UserSeenVacancy.telegram_id == telegram_id,
+                UserSeenVacancy.vacancy_id.in_(unique_ids),
+            )
+        }
+        db.add_all([
+            UserSeenVacancy(telegram_id=telegram_id, vacancy_id=vacancy_id)
+            for vacancy_id in unique_ids - existing_ids
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+
+def begin_initial_sync(telegram_id: int) -> bool:
+    """Start a first-subscription snapshot; return False if it is already done/running."""
+    db = SessionLocal()
+    try:
+        sync = db.query(UserInitialSync).filter(
+            UserInitialSync.telegram_id == telegram_id
+        ).first()
+        if sync:
+            if sync.is_syncing or sync.completed_at:
+                return False
+            sync.is_syncing = True
+        else:
+            db.add(UserInitialSync(telegram_id=telegram_id, is_syncing=True))
+        db.commit()
+        return True
+    finally:
+        db.close()
+
+
+def complete_initial_sync(telegram_id: int) -> None:
+    """Allow the periodic checker to deliver vacancies after the snapshot is stored."""
+    db = SessionLocal()
+    try:
+        sync = db.query(UserInitialSync).filter(
+            UserInitialSync.telegram_id == telegram_id
+        ).first()
+        if sync:
+            sync.is_syncing = False
+            sync.completed_at = datetime.utcnow()
             db.commit()
     finally:
         db.close()

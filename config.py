@@ -10,6 +10,10 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 # Polling Configuration
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))  # 5 minutes default
 
+# After a subscriber's first 5 listings, only vacancies published within this
+# many hours are sent; older ones that newly surface in a feed are skipped.
+MAX_VACANCY_AGE_HOURS = int(os.getenv("MAX_VACANCY_AGE_HOURS", "24"))
+
 # Database Configuration
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
@@ -152,11 +156,102 @@ UI_UX_DESIGNER_QUERIES = [
     "Дизайнер взаимодействия",
 ]
 
+JUNIOR_LAWYER_QUERIES = [
+    "Младший юрист",
+    "Junior юрист",
+    "Юрист",
+    "Помощник юриста",
+    "Юрист-стажер",
+    "Стажер юрист",
+    "Юрисконсульт",
+    "Помощник адвоката",
+    "Junior Lawyer",
+    "Lawyer",
+    "Legal Assistant",
+    "Paralegal",
+    "Legal Intern",
+    "Специалист по договорной работе",
+    "Специалист по комплаенсу",
+    "Compliance",
+]
+
+# Matched against title + description + employer. Avoid broad stems such as
+# "юридическ" (matches "юридическое лицо") or "договорн" ("договорная зарплата").
+JUNIOR_LAWYER_KEYWORDS = [
+    "юрист", "юрисконсульт", "адвокат", "правовед", "нотариус",
+    "lawyer", "legal", "paralegal", "attorney", "yurist",
+    "договорной работ", "комплаенс", "compliance",
+]
+
+# Senior-level titles are not wanted for a junior search.
+JUNIOR_TITLE_BLOCKLIST = SPAM_TITLE_BLOCKLIST + [
+    "senior", "lead", "head", "старший", "ведущий", "главный",
+    "руководитель", "начальник", "директор",
+]
+
+PARTNERSHIP_MANAGER_QUERIES = [
+    # English
+    "Partnership Manager",
+    "Strategic Partnerships",
+    "Business Development Manager",
+    "Key Account Manager",
+    "Partner Acquisition",
+    "Merchant Acquisition",
+    "Acquiring",
+    "Channel Partner Manager",
+    "Alliance Manager",
+    "B2B Sales Manager",
+    "Account Executive",
+    "Payments",
+    "Fintech",
+    "POS",
+    "BNPL",
+    # Русский
+    "Менеджер по партнёрствам",
+    "Менеджер по работе с партнёрами",
+    "Менеджер по развитию бизнеса",
+    "Менеджер по работе с ключевыми клиентами",
+    "Менеджер по привлечению партнёров",
+    "Менеджер по привлечению мерчантов",
+    "Менеджер по эквайрингу",
+    "Развитие партнёрской сети",
+    "Развитие каналов продаж",
+    "B2B-продажи",
+    "Работа с банками-партнёрами",
+    "POS-кредитование",
+    "Рассрочка",
+    "Корпоративные клиенты",
+    "МСБ",
+    # O'zbekcha
+    "Hamkorlik bo'yicha menejer",
+    "Biznesni rivojlantirish menejeri",
+    "Sotuv menejeri",
+]
+
+# Matched against title + description + employer.
+PARTNERSHIP_MANAGER_KEYWORDS = [
+    "partner", "alliance", "business development", "key account",
+    "account executive", "account manager", "acquisition", "acquiring",
+    "merchant", "channel", "b2b", "sales", "payment", "fintech",
+    "pos-", "pos ", " pos", "bnpl",
+    "партнер", "партнёр", "развитию бизнеса", "развития бизнеса",
+    "ключевыми клиентами", "ключевых клиентов", "привлечени", "мерчант",
+    "эквайринг", "каналов продаж", "продаж", "банк", "кредитован",
+    "рассрочк", "корпоративн", "мсб", "финтех", "платеж", "платёж",
+    "hamkorlik", "biznes", "sotuv",
+]
+
+# B2B sales roles are wanted, so the generic sales-manager block is lifted.
+PARTNERSHIP_MANAGER_TITLE_BLOCKLIST = [
+    term for term in SPAM_TITLE_BLOCKLIST if term != "менеджер по продажам"
+]
+
 USER_SEARCH_PROFILES = {
     308896015: {
         "queries": SEARCH_QUERIES,
         "relevant_keywords": RELEVANT_KEYWORDS,
         "title_blocklist": SPAM_TITLE_BLOCKLIST,
+        "include_remote": True,
     },
     1823478131: {
         "queries": UI_UX_DESIGNER_QUERIES,
@@ -164,14 +259,46 @@ USER_SEARCH_PROFILES = {
         "relevant_keywords": UI_UX_DESIGNER_QUERIES,
         # "дизайнер" is part of the requested titles, so it cannot be blocked.
         "title_blocklist": [term for term in SPAM_TITLE_BLOCKLIST if term != "дизайнер"],
+        # Tashkent-based (hh.uz area 2759) only; no remote vacancies.
+        "include_remote": False,
+    },
+    947657470: {
+        "queries": JUNIOR_LAWYER_QUERIES,
+        "relevant_keywords": JUNIOR_LAWYER_KEYWORDS,
+        "title_blocklist": JUNIOR_TITLE_BLOCKLIST,
+        # Legal work is jurisdiction-bound, so only Uzbekistan vacancies.
+        "include_remote": False,
+        # Junior level: no experience or 1-3 years only.
+        "experience_filters": ["noExperience", "between1And3"],
     },
 }
 
+# Profiles for subscribers known by Telegram username (without "@", lowercase).
+# Used when their numeric ID is not listed in USER_SEARCH_PROFILES.
+USERNAME_SEARCH_PROFILES = {
+    "m_asadullaev": {
+        "queries": PARTNERSHIP_MANAGER_QUERIES,
+        "relevant_keywords": PARTNERSHIP_MANAGER_KEYWORDS,
+        "title_blocklist": PARTNERSHIP_MANAGER_TITLE_BLOCKLIST,
+        "include_remote": True,
+    },
+}
 
-def get_search_profile(telegram_id: int) -> dict:
+# When a watched account sends /start, the bot messages the mapped Telegram ID.
+START_ALERTS = {
+    947657470: 308896015,
+}
+
+
+def get_search_profile(telegram_id: int, username: str = None) -> dict:
     """Return a user's dedicated profile, or the original default profile."""
+    if telegram_id in USER_SEARCH_PROFILES:
+        return USER_SEARCH_PROFILES[telegram_id]
+    if username and username.lstrip("@").lower() in USERNAME_SEARCH_PROFILES:
+        return USERNAME_SEARCH_PROFILES[username.lstrip("@").lower()]
     return USER_SEARCH_PROFILES.get(telegram_id, {
         "queries": SEARCH_QUERIES,
         "relevant_keywords": RELEVANT_KEYWORDS,
         "title_blocklist": SPAM_TITLE_BLOCKLIST,
+        "include_remote": True,
     })
