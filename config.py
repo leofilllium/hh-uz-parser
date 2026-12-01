@@ -280,7 +280,8 @@ USERNAME_SEARCH_PROFILES = {
         "queries": PARTNERSHIP_MANAGER_QUERIES,
         "relevant_keywords": PARTNERSHIP_MANAGER_KEYWORDS,
         "title_blocklist": PARTNERSHIP_MANAGER_TITLE_BLOCKLIST,
-        "include_remote": True,
+        # Tashkent-based (hh.uz area 2759) only; no remote vacancies.
+        "include_remote": False,
     },
 }
 
